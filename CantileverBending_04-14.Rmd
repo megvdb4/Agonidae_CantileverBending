@@ -1,0 +1,851 @@
+---
+title: "CantileverBending_04-14"
+author: "Meg L Vandenberg"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+# Cantilever Bending Analysis
+
+## Setup and helpers
+
+Functions used in code
+
+```{r, echo=FALSE}
+
+suppressPackageStartupMessages({
+  library(rlang)
+  library(readr)
+  library(dplyr)
+  library(stringr)
+  library(ggplot2)
+  library(purrr)
+  library(tidyr)
+  library(segmented)
+  library(scales) 
+  library(patchwork)
+  library(ggh4x)
+})
+
+recode_site <- function(x) {
+  x <- trimws(x)
+
+  dplyr::recode(
+    x,
+    "head" = "behind head",
+      "BehindHead" = "behind head",
+    "between fins" = "between dorsal fins",
+    "BetweenFins" = "between dorsal fins",
+    "dorsal fins" = "between dorsal fins",
+    "after fins" = "after dorsal fins",
+     "AfterFins" = "after dorsal fins",
+    "tail" = "tail",
+        "Tail" = "tail",
+    .default = x
+  )
+}
+
+recode_species <- function(x) {
+  x <- trimws(x)
+
+  dplyr::recode(
+    x,
+    "Agonopsis" = "Agonopsis vulsa",
+  "Inermis" = "Anoplagonus inermis",
+  "Bathyagonus" = "Bathyagonus alascanus",
+  "Trispinosa"       = "Odontopyxis trispinosa",
+    .default = x
+  )
+}
+
+species_labels <- c(
+  "Agonopsis" = "Agonopsis vulsa",
+  "Inermis" = "Anoplagonus inermis",
+  "Bathyagonus" = "Bathyagonus alascanus",
+  "Trispinosa"       = "Odontopyxis trispinosa"
+)
+
+site_levels <- c("behind head","between dorsal fins","after dorsal fins","tail")
+
+site_cols <- c(
+  "behind head"         = "#540b0e",
+  "between dorsal fins"  = "#9e2a2b",
+  "after dorsal fins"   = "#ca6702",
+  "tail"        = "#fdb541"
+)
+
+
+Individual_colors <- c("#E63946", "#383D57", "#E39B8C", "#4F51B1")
+
+species_cols <- c(
+  "Agonopsis vulsa"        = "#83c5be",
+  "Anoplagonus inermis"    = "#00a8e8",
+  "Bathyagonus alascanus"  = "#16697a",
+  "Odontopyxis trispinosa" = "#001d3d"
+)
+
+cfg <- list(
+  tol           = 1e-9,  # (reserved for future crops)
+  rows_to_drop  = 10,    # drop first N rows per test for EI/AUC calc (not used here)
+  xlim_pct_max  = 110    # cap x-axis at 110% of live max displacement for main fn
+)
+
+pub <- list(
+  proj_title   = "Cantilever bending in poachers (Agonidae)",
+  proj_sub     = "Force–displacement behavior; segmented breakpoint at % of live C-start displacement",
+  caption_fd   = "Paths show force–displacement up to each test's peak |Force| (filled dot). Dashed line marks 100% of the live C-start displacement for the focal specimen; dotted lines mark per-test segmented breakpoints.",
+  caption_vln  = "Boxes/violins summarize test-level segmented breakpoints scaled to each specimen’s live C-start displacement. Points are individual tests; black diamonds are site means.",
+  x_disp_mm    = expression("|Displacement| (mm)"),
+  y_force_n    = expression("|Force| (N)"),
+  x_disp_pct   = "Displacement (% of reference)",
+  y_bpct       = "Breakpoint (% of live C-start displacement)",
+  legend_test  = "Test",
+  legend_site  = "Body site",
+  legend_sp    = "Species"
+)
+
+label_site <- function(k) {
+  dplyr::case_when(
+    k == 1 ~ "head",
+    k == 2 ~ "dorsal fins",
+    k == 3 ~ "after fins",
+    k == 4 ~ "tail",
+    k >  4 ~ paste0("extra (test ", k, ")"),
+    TRUE   ~ NA_character_
+  )
+}
+
+trapz_xy <- function(x, y) {
+  x <- as.numeric(x); y <- as.numeric(y)
+  if (length(x) < 2L || length(y) < 2L) return(NA_real_)
+  dx <- diff(x)
+  ym <- head(y, -1L) + tail(y, -1L)
+  sum(dx * ym / 2, na.rm = TRUE)
+}
+
+.get_breakpoint_pct <- function(dsub) {
+  if (nrow(dsub) < 10 || dplyr::n_distinct(dsub$D_pct) < 5) return(NA_real_)
+
+  base_lm <- try(lm(F ~ D_pct, data = dsub), silent = TRUE)
+  if (inherits(base_lm, "try-error")) return(NA_real_)
+
+  psi0 <- median(dsub$D_pct, na.rm = TRUE)
+
+  seg_mod <- try(
+    segmented(base_lm, seg.Z = ~ D_pct, psi = psi0),
+    silent = TRUE
+  )
+  if (inherits(seg_mod, "try-error")) return(NA_real_)
+
+  as.numeric(seg_mod$psi[, "Est."])
+}
+
+resolve_species <- function(sp, data_species) {
+  sp <- trimws(sp)
+
+  # 1. exact match first
+  if (sp %in% data_species) {
+    return(sp)
+  }
+
+  # 2. partial match (case-insensitive)
+  hits <- data_species[stringr::str_detect(data_species, fixed(sp, ignore_case = TRUE))]
+
+  # 3. handle results
+  if (length(hits) == 0) {
+    stop(
+      "No species match found for: '", sp, "'\n",
+      "Available species:\n- ",
+      paste(unique(data_species), collapse = "\n- ")
+    )
+  }
+
+  if (length(hits) > 1) {
+    stop(
+      "Ambiguous species input: '", sp, "'\nMatches:\n- ",
+      paste(hits, collapse = "\n- ")
+    )
+  }
+
+  hits
+}
+```
+
+## Loading in C-start data and plotting relative turning radius - Fig. 1
+
+-   Loads in a .csv with C-start data
+
+-   Calculates relative turning radius as r/SL
+
+-   Plots relative turning radius
+
+```{r fig.width=10, fig.height=6, dpi = 300, echo=FALSE}
+#sheet with C-start data
+
+C_start_df <- read_csv("C-starts - Sheet1(2).csv", show_col_types = FALSE)
+
+C_start_df <- C_start_df %>%
+  mutate( Species    = factor(Species),
+    Individual = factor(Individual),
+    relative_turning_radius = `relative turning radius`,
+    Species = dplyr::recode(Species, !!!species_labels))
+
+Relative_turning_radius <- ggplot(C_start_df, aes(x = Species, y = relative_turning_radius)) +
+  geom_boxplot(width = 0.6, color = "black",fill = "grey90", outlier.shape = NA) +
+  geom_jitter(aes(color = factor(Individual)), width = 0.15, size = 2.5, alpha = 0.9) +
+  labs(x = NULL, y = "Relative turning radius", color = "Individual") +
+  theme_classic(base_size = 16) +
+  theme(axis.text.x = element_text(face = "italic"), axis.text.y = element_text(),
+    legend.position = c(0.9, 0.98), legend.text = element_text(),
+    legend.justification = c(0.2, 0.98), legend.title = element_text(),
+    legend.background = element_rect(fill = scales::alpha("white", 0.7)))+
+  scale_color_manual(values = Individual_colors)
+
+Relative_turning_radius
+
+ggsave(plot = Relative_turning_radius, dpi = 300, filename = "Relative_turning_radius.png",
+      width = 10, height = 6, units = "in")
+
+```
+
+## Second Moment of Area - Fig. 2
+
+-   Loads in data from 3D slicer
+
+-   Saves second moment of area data as a csv
+
+-   Plots a representative - Bathyagonus 3 Tail
+
+```{r fig.width=6, fig.height=4, dpi = 300, echo=FALSE}
+
+I_files <- list.files(path = "./MTS/SMA", pattern = "\\.csv$", full.names = TRUE)
+
+process_I_file <- function(file) {
+   I_df <- read_csv(file, show_col_types = FALSE)
+   I_summary <- I_df %>%
+    summarise( CSA_mean = mean(`CSA (mm^2)`, na.rm = TRUE),
+      Ina_mean = mean(`Ina (mm^4)`, na.rm = TRUE),
+      Ila_mean = mean(`Ila (mm^4)`, na.rm = TRUE), I_mean = mean(c(Ina_mean, Ila_mean)))
+  fname <- tools::file_path_sans_ext(basename(file))
+  meta  <- str_split(fname, "_", simplify = TRUE)
+  tibble(Species    = meta[1], Specimen = meta[2], Site = meta[3]) %>%
+    bind_cols(I_summary)}
+
+I_table <- map_dfr(I_files, process_I_file)
+  
+I_table <- I_table %>%
+  mutate(Site_label = recode_site(Site),
+    Site_label = factor(Site_label, levels = site_levels))%>%
+  mutate(Species = dplyr::recode(Species, !!!species_labels))
+
+readr::write_csv(I_table, "I_table.csv")
+
+target_file <- I_files %>%
+  keep(~ str_detect(.x, "Bathyagonus_3_Tail")) %>%
+  first()
+
+Bathy_I_df <- read_csv(target_file, show_col_types = FALSE)
+
+Bathy_I_df_long <- Bathy_I_df %>%
+  dplyr::select(`Percent (%)`, `Ina (mm^4)`, `Ila (mm^4)`) %>%
+  pivot_longer(cols = c( `Ina (mm^4)`, `Ila (mm^4)`),names_to = "Type",
+    values_to = "SecondMoment" ) %>%
+  mutate(Type = recode(Type, "Ina (mm^4)" = "I neutral axis", "Ila (mm^4)" = "I loading axis"))
+
+I_cols = c('I neutral axis' = '#199068', 'I loading axis' = '#590e85')
+
+Second_moment_of_area <- ggplot(Bathy_I_df_long, aes(x = `Percent (%)`, y = SecondMoment, color = Type)) +
+  geom_line() +
+  labs( x = "Percent (%)", y = "Second Moment of Area (mm^4)", color = "Axis" ) +
+  theme_classic(base_size = 10) +
+   theme(axis.text.x = element_text(), axis.text.y = element_text(),
+    legend.position = c(0.1, 0.98), legend.text = element_text(),
+    legend.justification = c(0.2, 0.98), legend.title = element_text(),
+    legend.background = element_rect(fill = scales::alpha("white", 0.7)))+
+  scale_color_manual(values = I_cols)
+
+Second_moment_of_area
+
+ggsave(plot = Second_moment_of_area, dpi = 300, filename = "Second_moment_of_area.png",
+       width = 10, height = 6, units = "in")
+
+```
+
+## Loading in MTS data
+
+Removes tests that were incomplete or failed. Renames tests so each specimen has tests 1 through 4.
+
+```{r, echo=FALSE}
+
+files <- list.files(path = "./MTS", pattern = "_test\\d+\\.csv$", full.names = TRUE)
+
+#function to read in first cycle of tests
+read_one <- function(f) {
+  df <- readr::read_csv(f, show_col_types = FALSE)
+  req <- c("Cycle","Time","Extension","Load")
+  missing <- setdiff(req, names(df))
+  if (length(missing)) {
+    stop(basename(f), " is missing columns: ", paste(missing, collapse = ", ")) }
+  c1 <- suppressWarnings(min(df$Cycle, na.rm = TRUE))
+  df %>%
+    dplyr::filter(Cycle == c1) %>%
+    dplyr::transmute(
+      Time         = .data$Time,
+      Displacement = .data$Extension,
+      Force        = .data$Load
+    ) %>%
+    dplyr::mutate(Test = tools::file_path_sans_ext(basename(f)))
+}
+
+#read files into dataframe
+first_cycle_all_tests <- purrr::map_dfr(files, read_one)
+
+#dissassemble name into parts
+parts <- strcapture(pattern = "^(.*?)(\\d+)_test(\\d+)$",
+  x       = first_cycle_all_tests$Test,
+  proto   = list(Species = character(),
+                 Specimen = integer(),
+                 TestNumber = integer())
+)
+if (anyNA(parts$Species) | anyNA(parts$Specimen) | anyNA(parts$TestNumber)) {
+  bad <- unique(first_cycle_all_tests$Test[
+    is.na(parts$Species) |
+      is.na(parts$Specimen) |
+      is.na(parts$TestNumber)
+  ])
+  stop("These files don't match 'Name<digits>_test<digits>':\n",
+       paste(bad, collapse = "\n"))
+}
+
+#get specimen and test number from files names
+first_cycle_all_tests <- dplyr::bind_cols(first_cycle_all_tests, parts) %>%
+  dplyr::mutate(
+    Specimen   = as.integer(Specimen),
+    TestNumber = as.integer(TestNumber)
+  ) %>%
+  dplyr::arrange(Species, Specimen, TestNumber, Time)
+
+#drop incomplete/ messed up tests
+drop_tests <- c(
+  "Agonopsis2_test5","Agonopsis2_test6","Agonopsis2_test7","Agonopsis2_test8",
+  "Agonopsis2_test1","Agonopsis2_test2","Agonopsis2_test3","Agonopsis2_test4",
+  "Agonopsis2_test9","Trispinosa1_test1",
+  "Inermis2_test2","Inermis3_test1",
+  "Bathyagonus1_test1","Bathyagonus1_test2","Bathyagonus1_test3","Bathyagonus1_test4"
+)
+
+if (length(drop_tests)) {
+  found <- unique(first_cycle_all_tests$Test)
+  not_found <- setdiff(drop_tests, found)
+  if (length(not_found)) {
+    message("Ignoring ", length(not_found), " missing Test IDs:\n  - ",
+            paste(not_found, collapse = "\n  - "))
+  }
+}
+
+first_cycle_filtered <- first_cycle_all_tests %>%
+  dplyr::filter(!Test %in% drop_tests)
+
+#Some specimens have test numbers not starting at 1; map to 1..k.
+#      Also add human-readable body site labels based on sequential index.
+
+test_map <- first_cycle_filtered %>%
+  dplyr::distinct(Species, Specimen, TestNumber) %>%
+  dplyr::arrange(Species, Specimen, TestNumber) %>%
+  dplyr::group_by(Species, Specimen) %>%
+  dplyr::mutate(
+    is_sequential =
+      (max(TestNumber) - min(TestNumber) + 1L) ==
+      dplyr::n_distinct(TestNumber),
+    TestNumber_seq = dplyr::dense_rank(TestNumber)
+  ) %>%
+  dplyr::ungroup()
+
+nonseq <- test_map %>%
+  dplyr::filter(!is_sequential) %>%
+  dplyr::distinct(Species, Specimen)
+
+first_cycle_clean <- first_cycle_filtered %>%
+  dplyr::left_join(
+    test_map %>%
+      dplyr::select(Species, Specimen, TestNumber, TestNumber_seq),
+    by = c("Species","Specimen","TestNumber")
+  ) %>%
+  dplyr::mutate(
+    Site = label_site(TestNumber_seq),
+    Test_label = paste0("test ", TestNumber_seq,
+                        " (orig ", TestNumber, ")")
+  ) %>%
+  dplyr::arrange(Species, Specimen, TestNumber_seq, Time)
+
+# # QC: who still has >4 tests
+# over_tested <- first_cycle_clean %>%
+#   dplyr::distinct(Species, Specimen, TestNumber) %>%
+#   dplyr::count(Species, Specimen, name = "n_tests") %>%
+#   dplyr::filter(n_tests > 4)
+# print(over_tested)
+
+C_start_data <- read_csv("C-starts - Sheet2.csv", show_col_types = FALSE)
+
+C_start_data <- C_start_data %>%
+  mutate(
+    Species    = factor(Species),
+    Individual = factor(Individual))
+```
+
+## Plotting force-displacement and fitting segmented regression -Fig. 3
+
+-   Converts displacement to % of C-start displacement
+
+-   Fits linear model, applies segmented regression
+
+-   Finds breakpoint as % displacement - interlocked point - saves to a .csv
+
+-   Calculates stiffness global, stiffness before interlocked and after - saves to .csv
+
+-   Plots a single specimen as example - Bathyagonus 3
+
+-   Plots interlocked scale point (breakpoints)
+
+```{r fig.width=6, fig.height=4, dpi = 300, echo=FALSE}
+first_cycle_clean <- first_cycle_clean %>%
+  mutate(Site = as.character(recode_site(Site)))
+
+analysis_ctx <- list(data = first_cycle_clean, ref = C_start_data,
+  site_levels = unique(first_cycle_clean$Site), site_cols = site_cols,
+  cfg = cfg, pub = pub)
+
+make_ref_tbl <- function(ref_data) {
+  ref_data %>%
+    group_by(Species, Individual) %>%
+    summarise(ref_disp = max(Displacement, na.rm = TRUE), .groups = "drop") %>%
+    mutate(Individual = as.integer(Individual))}
+
+prepare_cycle_data <- function(df, ref_tbl = NULL) {
+  df <- df %>%
+    mutate( D = abs(Displacement), F = abs(Force) ) %>%
+    arrange(Test, Time) %>%
+    group_by(Test) %>%
+    mutate( max_index = which.max(F), keep = row_number() <= max_index ) %>%
+    ungroup() %>%
+    filter(keep)
+  if (!is.null(ref_tbl)) {df <- df %>%
+      left_join(ref_tbl, by = c("Species", "Specimen" = "Individual")) %>%
+      mutate(ref_disp = coalesce(ref_disp, max(D, na.rm = TRUE)),
+        D_pct = 100 * D / ref_disp)} else {
+    df <- df %>%
+      mutate(D_pct = 100 * D / max(D, na.rm = TRUE)) } 
+  df %>% filter(D_pct <= 100)}
+
+get_mech_metrics <- function(dsub) {
+  if (nrow(dsub) < 10 || n_distinct(dsub$D_pct) < 5) {
+    return(tibble(
+      Breakpoint_pct = NA_real_,
+      Stiffness_global_Nmm = NA_real_,
+      Stiffness_before_Nmm = NA_real_,
+      Stiffness_after_Nmm  = NA_real_
+    ))
+  }
+  
+  lm_fit <- try(lm(F ~ D_pct, data = dsub), silent = TRUE)
+  if (inherits(lm_fit, "try-error")) {
+    return(tibble(
+      Breakpoint_pct = NA_real_,
+      Stiffness_global_Nmm = NA_real_,
+      Stiffness_before_Nmm = NA_real_,
+      Stiffness_after_Nmm  = NA_real_
+    ))
+  }
+  
+  seg <- try(
+    segmented::segmented(
+      lm_fit,
+      seg.Z = ~ D_pct,
+      psi = median(dsub$D_pct, na.rm = TRUE)
+    ),
+    silent = TRUE
+  )
+  
+  if (inherits(seg, "try-error")) {
+    return(tibble(
+      Breakpoint_pct = NA_real_,
+      Stiffness_global_Nmm = NA_real_,
+      Stiffness_before_Nmm = NA_real_,
+      Stiffness_after_Nmm  = NA_real_
+    ))
+  }
+  
+  # ---- breakpoint ----
+  bp <- as.numeric(seg$psi[, "Est."])
+  
+  # ---- slopes (% space) ----
+  coefs <- coef(seg)
+  slope_before_pct <- coefs["D_pct"]
+  slope_after_pct  <- coefs["D_pct"] + coefs["U1.D_pct"]
+  slope_global_pct <- coef(lm_fit)["D_pct"]
+  
+  # ---- convert to N/mm ----
+  ref_disp <- unique(dsub$ref_disp)[1]
+  conv <- 100 / ref_disp
+  
+  tibble(
+    Breakpoint_pct       = bp,
+    Stiffness_global_Nmm = slope_global_pct * conv,
+    Stiffness_before_Nmm = slope_before_pct * conv,
+    Stiffness_after_Nmm  = slope_after_pct  * conv
+  )
+}
+
+compute_all_breakpoints <- function(ctx) {
+  ref_tbl <- make_ref_tbl(ctx$ref)
+  df <- prepare_cycle_data(ctx$data, ref_tbl)
+  
+  bp_tbl <- df %>%
+    group_by(Test) %>%
+    group_modify(~ get_mech_metrics(.x)) %>%
+    ungroup() %>%
+    left_join(distinct(ctx$data, Test, Species, Specimen, Site), by = "Test") %>%
+    mutate(
+      Site = factor(Site, levels = ctx$site_levels),
+      Specimen = as.integer(Specimen)
+    )
+  
+  bp_tbl
+}
+
+plot_species_interlocked <- function(sp, specimen_id, ctx, ref_df = NULL) {
+  ref_tbl <- make_ref_tbl(ctx$ref)
+  df_raw <- ctx$data %>%
+    filter(Species == sp,Specimen == as.integer(specimen_id)) %>%
+    mutate( D = abs(Displacement), F = abs(Force)) %>%
+    arrange(Test, Time) %>%
+    group_by(Test) %>%
+    mutate(max_index = which.max(F), keep = row_number() <= max_index) %>%
+    ungroup() %>% filter(keep)
+  if (nrow(df_raw) == 0) stop("No data after filtering.")
+
+  # ---- reference scaling ----
+  ref_disp <- if (!is.null(ref_df)) {ref_sub <- ref_df %>%
+      filter(Species == sp, Individual == as.integer(specimen_id))
+    if (nrow(ref_sub) == 0) stop("No matching ref rows")
+    max(ref_sub$Displacement, na.rm = TRUE) } else { NA_real_ }
+
+  df <- df_raw %>%
+    mutate( D_pct = 100 * D / ref_disp,
+      Site = factor(Site, levels = ctx$site_levels) ) %>% arrange(Test, D_pct)  
+
+  fit_one_test <- function(dsub) {
+    if (nrow(dsub) < 10 || n_distinct(dsub$D_pct) < 5) return(NULL)
+    lm_fit <- try(lm(F ~ D_pct, data = dsub), silent = TRUE)
+    if (inherits(lm_fit, "try-error")) return(NULL)
+    seg <- try( segmented::segmented( lm_fit, seg.Z = ~ D_pct,
+        psi = median(dsub$D_pct, na.rm = TRUE) ), silent = TRUE )
+    if (inherits(seg, "try-error")) return(NULL)
+    list(fitted = tibble( D_pct = dsub$D_pct, Fitted = fitted(seg), Test = dsub$Test,
+        Site = dsub$Site),
+      bp = tibble(Test = unique(dsub$Test), Site = unique(dsub$Site),
+        Breakpoint = as.numeric(seg$psi[, "Est."]) ) ) }
+
+  fits <- df %>%
+    group_split(Test) %>%
+    map(fit_one_test) %>%
+    compact()
+
+  fitted_df <- map_dfr(fits, "fitted")
+  bp_df <- map_dfr(fits, "bp")
+
+  bp_df <- bp_df %>%
+    filter(!is.na(Breakpoint)) %>%
+    filter(Breakpoint <= ctx$cfg$xlim_pct_max)
+
+  p <- ggplot(df, aes(D_pct, F, color = Site, group = Test)) +
+    geom_point(alpha = 0.3, size = 0.8) +
+    geom_vline(xintercept = 100, linetype = 2, linewidth = 0.6) +
+    scale_color_manual(values = ctx$site_cols) +
+    coord_cartesian(xlim = c(0, ctx$cfg$xlim_pct_max)) +
+    labs(x = ctx$pub$x_disp_pct, y = ctx$pub$y_force_n, color = ctx$pub$legend_site ) +
+    theme_classic(base_size = 10) +
+    theme(axis.text.x = element_text(), axis.text.y = element_text(),
+      legend.position = c(0.1, 0.98), legend.justification = c(0.2, 0.98),
+      legend.text = element_text(),
+      legend.background = element_rect(fill = scales::alpha("white", 0.7),colour = NA),
+      legend.title = element_text())
+
+  # ---- fitted lines (IMPORTANT: inherits behavior like old version) ----
+  if (nrow(fitted_df) > 0) {
+    p <- p + geom_line( data = fitted_df, aes(D_pct, Fitted, group = Test), linewidth = 1.1 ) }
+
+  # ---- breakpoints ----
+  if (nrow(bp_df) > 0) {
+    p <- p + geom_vline(data = bp_df, aes(xintercept = Breakpoint), linetype = 3,
+  linewidth = 0.9, color = "black") }
+
+  print(p)
+  invisible(list(plot = p, breakpoints = bp_df))}
+
+bp_all <- compute_all_breakpoints(analysis_ctx)
+
+bp_all <- bp_all %>%
+  mutate(Species = as.character(recode_species(Species)))
+
+p_bp_site_speciescolor <- bp_all %>%
+  dplyr::filter(!is.na(Breakpoint_pct), Site %in% site_levels) %>%
+  ggplot(aes(x = Site, y = Breakpoint_pct)) +
+  geom_boxplot(fill = site_cols, color = "grey35", outlier.shape = NA, width = 0.6) +
+  geom_jitter(aes(color = Species), width = 0.15, height = 0, alpha = 0.8, size = 2)+
+  scale_color_manual(values = species_cols, labels = species_labels)+
+  stat_summary(fun = mean, geom = "point", shape = 23, size = 3, fill = "black", 
+    color = "white", stroke = 0.7) +
+  coord_cartesian(ylim = c(0, 100)) +
+  labs(x = NULL, y = "Interlocked scale point (% of live max displacement)", 
+    color = "Species")+
+  theme_classic(base_size = 10) + 
+  theme(axis.text.x = element_text(), axis.text.y = element_text(),
+    legend.position = c(0.9, 0.35),  legend.text = element_text(face = "italic"),
+    legend.justification = c(0.98, 0.98), legend.title = element_text(),
+    legend.background = element_rect(fill = scales::alpha("white", 0.7)))
+print(p_bp_site_speciescolor)
+
+ggsave(plot = p_bp_site_speciescolor, dpi = 300, filename = "Interlocked_point_site.png",
+       width = 10, height = 6, units = "in")
+
+# ---- Change here to plot a different specimen
+example_plot <- plot_species_interlocked(
+  sp = "Bathyagonus",
+  specimen_id = 3,
+  ctx = analysis_ctx,
+  ref_df = C_start_data
+)
+```
+
+## Calculating Work - Fig. 4
+
+-   Calculates work to 100% of C-start displacement
+
+-   Calculates work to scale interlocked point
+
+-   Saves work table as a .csv
+
+-   Plots work to 100% of C_start displacement and % work after interlocked point
+
+```{r fig.width=6, fig.height=4, dpi = 300, echo=FALSE}
+
+compute_work_from_existing_bp <- function(ctx, bp_tbl) {
+
+  df <- prepare_cycle_data(ctx$data, make_ref_tbl(ctx$ref))
+
+  df <- df %>%
+    left_join(bp_tbl %>% dplyr::select(Test, Breakpoint_pct), by = "Test") %>%
+    filter(!is.na(Breakpoint_pct))
+
+  path_work <- function(dsub) { 
+    dsub <- dsub %>% arrange(D)
+    dD <- diff(dsub$D)
+    F_mid <- head(dsub$F, -1)
+    sum(F_mid * dD, na.rm = TRUE)}
+
+df %>%
+  group_by(Test, Species, Specimen, Site) %>%
+  group_modify(function(dsub, key) {
+    bp <- unique(dsub$Breakpoint_pct)
+    bp <- bp[!is.na(bp)]
+    if (length(bp) == 0) return(tibble())
+    bp <- bp[1]
+    d_bp  <- dsub %>% filter(D_pct <= bp)
+    d_100 <- dsub %>% filter(D_pct <= 100)
+    tibble(Breakpoint_pct  = bp, Work_to_bp_Nmm  = path_work(d_bp),
+      Work_to_100_Nmm = path_work(d_100), E_post_Nmm = pmax(
+        path_work(d_100) - path_work(d_bp), 0))}) %>%
+  ungroup()}
+all_pairs <- first_cycle_clean %>%
+  dplyr::distinct(Species, Specimen) %>%
+  dplyr::arrange(Species, Specimen)
+
+# Run the work calc for every specimen
+all_work_tables <- compute_work_from_existing_bp(analysis_ctx, bp_all)
+
+all_work_tables <- all_work_tables %>%
+  mutate(Species = as.character(recode_species(Species)))
+
+readr::write_csv(all_work_tables, "Work_to_breakpoint_and_100_all_tests.csv")
+
+work_long_pct <- all_work_tables %>%
+  dplyr::select(Species, Specimen, Test, Site, Work_to_bp_Nmm, E_post_Nmm) %>%
+  tidyr::pivot_longer(cols = c(Work_to_bp_Nmm, E_post_Nmm),names_to = "Work_phase",
+    values_to = "Work_Nmm"
+  ) %>%
+  mutate(Work_phase = recode(Work_phase, Work_to_bp_Nmm = "Work to breakpoint",
+      E_post_Nmm= "Work after breakpoint"), Work_phase = factor(Work_phase,
+      levels = c("Work to breakpoint", "Work after breakpoint") )
+  ) %>%
+  group_by(Species, Specimen, Test) %>%
+  mutate(Total_work = sum(Work_Nmm, na.rm = TRUE), Work_percent = Work_Nmm / Total_work * 100
+  ) %>%
+  ungroup()
+
+work_long_pct <- work_long_pct %>%
+  mutate(Site = factor(Site, levels = site_levels)) %>%
+  mutate(Species = as.character(recode_species(Species)))
+
+ymax_shared <- max(all_work_tables$Work_to_100_Nmm, work_long_pct$Work_Nmm, na.rm = TRUE)
+
+p_work100_final <- ggplot(all_work_tables, aes(x = Site, y = Work_to_100_Nmm,
+              fill = Species)) +
+  geom_boxplot(position = position_dodge(width = 0.75), width = 0.6,outlier.shape = NA,
+               alpha = 0.9, color = "black") +
+  geom_jitter(aes(fill = Species), shape = 21, color = "gray60",stroke = 0.7, size = 2.5,
+              alpha = 0.9, position = position_jitterdodge(dodge.width = 0.75,
+              jitter.width = 0.12)) +
+  stat_summary(fun = mean, geom = "point", shape = 23, size = 3.5, fill = "black",
+               color = "white", stroke = 0.8, position = position_dodge(width = 0.75)) +
+  scale_fill_manual(values = species_cols) +
+  scale_y_continuous( limits = c(0, ymax_shared), expand = expansion(mult = c(0, 0.05)))+
+  labs( x = NULL, y = "Work to 100% of C-start (N/mm)", fill = "Species") +
+  theme_classic(base_size = 9.5) +
+  theme( axis.text.x = element_blank(), axis.ticks.x = element_blank(),
+     axis.text.y = element_text(),  axis.title.y = element_text(),
+     legend.position = c(0.85, 0.85), legend.text = element_text(face = "italic"),
+     legend.background = element_rect(fill = alpha("white", 0.6)), 
+     legend.key.size = unit(0.8, "lines"))
+
+#p_work100_final
+
+p_panelB_pct <- ggplot( work_long_pct %>% 
+    dplyr::filter(Work_phase == "Work after breakpoint"), aes(x = Site, y = Work_percent,
+    fill = Species)) +
+  geom_boxplot(position = position_dodge(width = 0.8),width = 0.7,outlier.shape = NA,
+    color = "black" ) +
+  geom_jitter(aes(color = Species), position = position_jitterdodge(dodge.width = 0.8,
+      jitter.width = 0.12), size = 2, alpha = 0.8 ) +
+  scale_y_continuous(limits = c(0, 100), expand = expansion(mult = c(0, 0.05))) +
+  scale_fill_manual(values = species_cols) +
+  scale_color_manual(values = species_cols) +
+  labs(x = NULL, y = "% Work after breakpoint") +
+  theme_classic(base_size = 10) +
+  theme(axis.text.x = element_text(size = 10),
+    axis.text.y = element_text(),  axis.title.y = element_text(), legend.position = "none")
+
+#p_panelB_pct
+
+  work_facet <- p_work100_final / p_panelB_pct +
+  plot_annotation(tag_levels = "A")
+  
+  work_facet
+
+ggsave(filename = "work_facet.png", plot = work_facet, width = 6, height = 4, dpi = 300)
+```
+
+## Stiffness - Fig. 5
+
+-   Plots stiffness in N/mm before and after scales are in locked position
+
+-   Stiffness is the slope of the force-displacement curve
+
+```{r fig.width=6, fig.height=4, dpi = 300, echo=FALSE}
+
+stiff_ratio_df <- bp_all %>%
+  filter( !is.na(Stiffness_before_Nmm), !is.na(Stiffness_after_Nmm),
+  Stiffness_before_Nmm != 0) %>%
+  mutate( Stiffness_ratio = Stiffness_after_Nmm / Stiffness_before_Nmm )
+
+stiff_long <- stiff_ratio_df %>%
+  pivot_longer(cols = c(Stiffness_before_Nmm, Stiffness_after_Nmm),names_to = "Phase",
+    values_to = "Stiffness") %>%
+  mutate( Phase = recode(Phase, Stiffness_before_Nmm = "Before",
+      Stiffness_after_Nmm = "After"),
+    Phase = factor(Phase, levels = c("Before", "After")), 
+    Site = factor(Site, levels = site_levels) )
+
+species_labels_truncate <- c( 
+  "Agonopsis vulsa" = "A. vulsa",
+  "Anoplagonus inermis" = "A. inermis",
+  "Bathyagonus alascanus" = "B. alascanus",
+  "Odontopyxis trispinosa"       = "O. trispinosa")
+
+
+p_stiffness <- ggplot(stiff_long, aes(x = Phase, y = Stiffness)) +
+  geom_boxplot(aes(fill = Species, alpha = Phase),width = 0.6, outlier.shape = NA,
+    color = "black") +
+  geom_jitter( aes(color = Site), width = 0.15, size = 2, alpha = 0.9 ) +
+  stat_summary( fun = mean, geom = "point", shape = 23, size = 3, fill = "white",
+    color = "black", stroke = 0.7 ) +
+  facet_wrap(~ Species, nrow = 1,  labeller = as_labeller(species_labels_truncate)) +
+   guides(fill = "none")+
+  scale_fill_manual(values = species_cols, guide = "none") +
+  scale_alpha_manual(values = c("Before" = 0.6, "After" = 1), guide = "none") +
+  scale_color_manual(values = site_cols) +
+  labs(x = 'Scale locked point', y = "Stiffness (N/mm)") +
+  theme_classic(base_size = 10) +
+  theme( strip.background = element_rect(fill = "grey90", linewidth = 0), 
+         strip.text = element_text(face = "italic", size = 10),
+  axis.ticks.x = element_blank(), axis.ticks.y = element_line(),
+  axis.text.x = element_text(size = 10), axis.text.y = element_text(size = 10),
+  axis.title.x = element_text(size = 10), axis.title.y = element_text(size = 10),
+  legend.text = element_text( size = 8), legend.title = element_text(size = 9),
+  legend.background = element_rect(fill = alpha("lightgrey", 0.1)),
+  legend.position = c(0.56, 0.85),
+  legend.key.size = unit(0.6, "lines"))
+p_stiffness
+
+ggsave("stiffness.png", plot = p_stiffness, width = 16, height = 12,  dpi = 300)
+
+
+
+```
+
+## Effective armor stiffness - Fig. 6 
+
+-   Calculates E or Effective armor stiffness using Euler Beam theory and Timoshenko beam theory
+
+-   Uses second moment of area (I) combined with force data
+
+-   Plots E_timoshenko
+
+```{r fig.width=6, fig.height=4, dpi = 300, echo=FALSE}
+
+max_fd <- first_cycle_clean %>%
+  dplyr::mutate( F = abs(Force),  D = abs(Displacement)
+  ) %>%
+  dplyr::group_by(Test, Species, Specimen, Site) %>%
+  dplyr::summarise(F_max = max(F, na.rm = TRUE),D_max = max(D, na.rm = TRUE), .groups = "drop")%>%
+   mutate(Species = as.character(recode_species(Species)))%>%
+   mutate(Site = as.character(recode_site(Site)))
+
+I_table <- I_table %>%
+  mutate(Specimen = as.integer(Specimen))%>%
+  mutate(Site = as.character(recode_site(Site)))
+
+E_df <- max_fd %>%
+  dplyr::left_join(I_table, by = c("Species", "Specimen", "Site"))
+
+E_df <- E_df %>%
+  dplyr::mutate(
+    E_eulerbeam = (F_max * 1000) / (3 * D_max * I_mean))  # N/mm² = MPa
+
+E_df <- E_df %>%
+  dplyr::mutate(
+    E_timoshenko = ((F_max * 1000) / (3 * D_max * I_mean)) + ((2*(1+0.3)*10*F_max)/((0.53)*CSA_mean*D_max)) ) # N/mm² = MPa
+
+p_E_species_timoshenko <- ggplot(E_df, aes(x = Species, y = E_timoshenko, fill = Site)) +
+  geom_boxplot(position = position_dodge(width = 0.8), outlier.shape = NA) +
+  geom_jitter(aes(color = Site), position = position_dodge(width = 0.8),
+              size = 2, alpha = 0.7) +
+  stat_summary(fun = mean, geom = "point", position = position_dodge(width = 0.8),
+    shape = 23, size = 3, fill = "black", color = "white") +
+  scale_fill_manual(values = site_cols) +
+  scale_color_manual(values = site_cols) +
+  scale_x_discrete(labels = species_labels_truncate) +
+  labs( y = "Effective armor stiffness (MPa)") +
+  theme_classic(base_size = 12)+
+  theme( axis.text.x = element_text(face = "italic"), axis.ticks.x = element_blank(),
+     axis.text.y = element_text(),  axis.title.y = element_text(),
+     legend.position = c(0.18, 0.85), legend.text = element_text(),
+     legend.background = element_rect(fill = alpha("white", 0.6)), 
+     legend.key.size = unit(0.8, "lines"), axis.title.x = element_blank())
+
+print(p_E_species_timoshenko)
+
+ggsave("EffectiveArmorStiffness.png", p_E_species_timoshenko,width = 8, height = 4.5,
+  dpi = 600)
+
+```
