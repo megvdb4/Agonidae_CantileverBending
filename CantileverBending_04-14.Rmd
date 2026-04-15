@@ -793,7 +793,7 @@ ggsave("stiffness.png", plot = p_stiffness, width = 16, height = 12,  dpi = 300)
 
 ```
 
-## Effective armor stiffness - Fig. 6 
+## Effective armor stiffness - Fig. 6
 
 -   Calculates E or Effective armor stiffness using Euler Beam theory and Timoshenko beam theory
 
