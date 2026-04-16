@@ -638,6 +638,10 @@ work_long_pct <- work_long_pct %>%
   mutate(Site = factor(Site, levels = site_levels)) %>%
   mutate(Species = as.character(recode_species(Species)))
 
+all_work_tables <- all_work_tables %>%
+  mutate(Site = factor(Site, levels = site_levels)) %>%
+  mutate(Species = as.character(recode_species(Species)))
+
 ymax_shared <- max(all_work_tables$Work_to_100_Nmm, work_long_pct$Work_Nmm, na.rm = TRUE)
 
 p_work100_final <- ggplot(all_work_tables, aes(x = Site, y = Work_to_100_Nmm,
@@ -647,13 +651,14 @@ p_work100_final <- ggplot(all_work_tables, aes(x = Site, y = Work_to_100_Nmm,
   geom_jitter(aes(fill = Species), shape = 21, color = "gray60",stroke = 0.7, size = 2.5,
               alpha = 0.9, position = position_jitterdodge(dodge.width = 0.75,
               jitter.width = 0.12)) +
-  stat_summary(fun = mean, geom = "point", shape = 23, size = 3.5, fill = "black",
-               color = "white", stroke = 0.8, position = position_dodge(width = 0.75)) +
+  stat_summary( aes(group = Site),fun = mean, geom = "point", shape = 23, size = 3.5, 
+              fill = "grey", color = "black", stroke = 0.8, 
+              position = position_dodge(width = 0.75)) +
   scale_fill_manual(values = species_cols) +
   scale_y_continuous( limits = c(0, ymax_shared), expand = expansion(mult = c(0, 0.05)))+
-  labs( x = NULL, y = "Work to 100% of C-start (N/mm)", fill = "Species") +
+  labs( x = site_levels, y = "Work to 100% of C-start (N/mm)", fill = "Species") +
   theme_classic(base_size = 10) +
-  theme( axis.text.x = element_blank(), axis.ticks.x = element_blank(),
+  theme( 
      axis.text.y = element_text(size = 10),  axis.title.y = element_text(size = 10),
      legend.position = c(0.87, 0.85), legend.text = element_text(face = "italic", size = 10),
      legend.background = element_rect(fill = "transparent"), 
@@ -854,4 +859,39 @@ p_I_mean <- ggplot(I_mean_table, aes(x = Species, y = I_mean, color = Site)) +
      legend.key.size = unit(0.8, "lines"), axis.title.x = element_blank())
 
 print(p_I_mean)
+
+
+work_mean_table <- work_long_pct %>%
+  dplyr::group_by(Species, Site) %>%
+  dplyr::summarise(
+    work_mean = mean(Total_work, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+stiffness_ratio_mean_table <- stiff_ratio_df %>%
+  dplyr::group_by(Species, Site) %>%
+  dplyr::summarise(
+    stiff_mean = mean(Stiffness_ratio, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+p_stiff_ratio <- ggplot(stiffness_ratio_mean_table, aes(x = Species, y = stiff_mean, color = Site)) +
+  geom_point()+
+  #geom_boxplot(position = position_dodge(width = 0.8), outlier.shape = NA) +
+ # geom_jitter(aes(color = Site), position = position_dodge(width = 0.8),
+            #  size = 2, alpha = 0.7) +
+  #stat_summary(fun = mean, geom = "point", position = position_dodge(width = 0.8),
+  #  shape = 23, size = 3, fill = "black", color = "white") +
+  #scale_fill_manual(values = site_cols) +
+  scale_color_manual(values = site_cols) +
+  #scale_x_discrete(labels = species_labels_truncate) +
+  labs( y = "I") +
+  theme_classic(base_size = 12)+
+  theme( axis.text.x = element_text(face = "italic"), axis.ticks.x = element_blank(),
+     axis.text.y = element_text(),  axis.title.y = element_text(),
+     legend.position = c(0.18, 0.85), legend.text = element_text(),
+     legend.background = element_rect(fill = alpha("white", 0.6)), 
+     legend.key.size = unit(0.8, "lines"), axis.title.x = element_blank())
+
+p_stiff_ratio
 ```
